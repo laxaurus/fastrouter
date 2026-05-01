@@ -1,0 +1,42 @@
+model_list:
+  - model_name: llama3.2
+    litellm_params:
+      model: ollama/llama3.2
+      api_base: http://ollama:11434
+      timeout: 120
+
+  - model_name: llama3.1
+    litellm_params:
+      model: ollama/llama3.1
+      api_base: http://ollama:11434
+      timeout: 120
+
+  - model_name: qwen2.5
+    litellm_params:
+      model: ollama/qwen2.5
+      api_base: http://ollama:11434
+      timeout: 120
+
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      timeout: 60
+
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      timeout: 60
+
+  - model_name: claude-3-5-sonnet
+    litellm_params:
+      model: anthropic/claude-3-5-sonnet-20241022
+      timeout: 60
+
+general_settings:
+  master_key: sk-litellm-master
+  database_url: postgresql://postgres:postgres@postgres:5432/litellm
+
+router_settings:
+  routing_strategy: simple-shuffle
+  timeout: 60
+  retries: 2

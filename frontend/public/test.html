@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>LLM Router Test</title>
+    <style>
+        body { font-family: sans-serif; padding: 40px; max-width: 800px; margin: 0 auto; }
+        .success { color: green; }
+        .error { color: red; }
+        button { padding: 10px 20px; margin: 5px; cursor: pointer; }
+        pre { background: #f4f4f4; padding: 15px; overflow-x: auto; }
+    </style>
+</head>
+<body>
+    <h1>LLM Router - Connection Test</h1>
+    
+    <div id="status">
+        <p>Testing connections...</p>
+    </div>
+
+    <h2>Actions</h2>
+    <button onclick="testApi()">Test API</button>
+    <button onclick="testBackend()">Test Backend</button>
+    <button onclick="testLiteLLM()">Test LiteLLM</button>
+    <button onclick="window.location.href='/'">Go to App</button>
+
+    <h2>Results</h2>
+    <pre id="results">Click a button to test...</pre>
+
+    <script>
+        const API_URL = 'http://localhost:8000';
+        const LITELLM_URL = 'http://localhost:4000';
+
+        async function testBackend() {
+            const results = document.getElementById('results');
+            try {
+                const response = await fetch(`${API_URL}/health`);
+                const data = await response.json();
+                results.textContent = 'Backend Health:\n' + JSON.stringify(data, null, 2);
+                results.className = 'success';
+            } catch (error) {
+                results.textContent = 'Backend Error:\n' + error.message;
+                results.className = 'error';
+            }
+        }
+
+        async function testApi() {
+            const results = document.getElementById('results');
+            try {
+                const response = await fetch(`${API_URL}/health`, {
+                    headers: { 'Accept': 'application/json' }
+                });
+                const data = await response.json();
+                results.textContent = 'API Response:\n' + JSON.stringify(data, null, 2);
+                results.className = 'success';
+            } catch (error) {
+                results.textContent = 'API Error:\n' + error.message;
+                results.className = 'error';
+            }
+        }
+
+        async function testLiteLLM() {
+            const results = document.getElementById('results');
+            try {
+                const response = await fetch(`${LITELLM_URL}/health`);
+                const text = await response.text();
+                results.textContent = 'LiteLLM Response:\n' + text;
+                results.className = 'success';
+            } catch (error) {
+                results.textContent = 'LiteLLM Error:\n' + error.message;
+                results.className = 'error';
+            }
+        }
+
+        // Auto-test on load
+        window.onload = async () => {
+            const status = document.getElementById('status');
+            try {
+                await testBackend();
+                status.innerHTML = '<p class="success">✅ Backend is reachable</p>';
+            } catch (e) {
+                status.innerHTML = '<p class="error">❌ Backend not reachable</p>';
+            }
+        };
+    </script>
+</body>
+</html>
