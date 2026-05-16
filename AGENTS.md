@@ -1,0 +1,143 @@
+# AGENTS.md — LLM Router
+
+## Project Overview
+
+LLM Router is a production-ready API gateway that proxies LLM requests through a LiteLLM backend, with a FastAPI management layer and React portal. It supports 100+ cloud providers plus local models (Ollama), with user management, API key management, usage tracking, billing via multiple payment gateways, and rate limiting.
+
+## Architecture
+
+```
+React Portal (port 3000/3001)  →  FastAPI Backend (port 8000)  →  LiteLLM Proxy (port 4000)  →  LLM Providers
+         ↑                               ↑                                ↑
+    HashRouter                     JWT auth / API keys              Ollama (11434)
+    axios interceptors            SQLAlchemy + Alembic              PostgreSQL (5432)
+    Tailwind CSS                  Pydantic schemas                  Redis (6379)
+```
+
+- **Frontend**: React 18 SPA served by nginx (Docker), using HashRouter, Tailwind, axios with interceptors
+- **Backend**: FastAPI app (`backend/main.py`) — all routes defined in a single file, managers in separate modules
+- **LiteLLM Proxy**: Upstream OpenAI-compatible proxy, handles model routing, fallbacks, rate limiting
+- **Database**: PostgreSQL with two databases (`llm_router` for backend, `litellm` for LiteLLM)
+- **Payments**: Abstract factory pattern — Stripe, Coinbase Commerce, PayPal, Local/Manual
+
+## Essential Commands
+
+All from project root. Commands auto-detect `docker compose` vs `docker-compose`.
+
+```bash
+make build              # Build all Docker images
+make up                 # Start all services (detached)
+make down               # Stop all services
+make logs               # Tail all logs
+make logs-backend       # Tail backend logs only
+make test-unit          # Run Python unit tests (pytest in backend dir)
+make test-integration   # Run Python integration tests
+make test-e2e           # Run Playwright E2E tests
+make migrate            # Run Alembic migrations in backend container
+make makemigrations message="add foo"  # Auto-generate migration
+make dev-backend        # Run backend locally: uvicorn main:app --reload --port 8000
+make dev-frontend       # Run frontend locally: npm start
+make format             # black --line-length 100
+make lint               # flake8 --max-line-length 100 --extend-ignore E203
+make typecheck          # mypy . --ignore-missing-imports
+make shell-backend       # bash in backend container
+make shell-db            # psql in postgres container
+```
+
+## Code Organization
+
+```
+backend/
+  main.py              # All FastAPI routes, CORS config, payment gateway init, lifespan
+  models.py            # SQLAlchemy ORM models (User, APIKey, UsageRecord, BillingRecord, Subscription, Invoice, PaymentMethod, PaymentTransaction)
+  schemas.py           # Pydantic request/response schemas
+  database.py          # Engine, SessionLocal, get_db() dependency
+  auth.py              # JWT creation/verification, password hashing, get_current_user dependency, + Pydantic auth models (UserCreate, UserLogin, Token)
+  api_keys.py          # APIKeyManager class — key generation (prefix sk-lr-), SHA-256 hashing, CRUD
+  billing.py           # BillingManager class — usage recording, cost calculation, stats, invoices, subscriptions
+  users.py             # UserManager class — user CRUD
+  startup.py           # wait_for_litellm() health check (currently disabled)
+  payments/
+    base.py            # Abstract PaymentGateway interface + dataclasses (CheckoutResponse, WebhookEvent, GatewaySubscription)
+    factory.py         # PaymentGatewayFactory — registry-based provider selection
+    stripe_gateway.py  # Stripe implementation
+    coinbase_gateway.py
+    paypal_gateway.py
+    local_gateways/    # Manual/bank-transfer implementation
+  alembic/             # Alembic migrations
+
+frontend/
+  src/
+    App.js             # HashRouter, routes, AuthProvider wrapper
+    index.js           # React entry point
+    contexts/AuthContext.js   # Auth state, login/logout/register, token storage
+    services/api.js           # axios instance with interceptors (auto-attach Bearer token, redirect on 401)
+    components/
+      Layout.js        # Sidebar nav + Outlet
+      ProtectedRoute.js
+      Card.js          # Reusable card wrapper
+      ChatTest.js      # Inline chat test widget
+    pages/
+      Dashboard.js, APIKeys.js, Usage.js, Models.js, Billing.js, Login.js, Register.js
+
+tests/
+  unit/                # pytest unit tests (mock db sessions)
+  integration/         # pytest + TestClient + SQLite in-memory
+  e2e/                 # Playwright E2E specs
+  playwright.config.js # Base URL defaults to localhost:3000, tests chromium/firefox/webkit/mobile
+```
+
+## Key Conventions & Patterns
+
+### Backend
+
+- **Manager pattern**: Business logic in `*Manager` classes that take a `db: Session` in `__init__` (see `UserManager`, `APIKeyManager`, `BillingManager`)
+- **All UUID PKs**: Every table uses `String(36)` UUID primary keys generated by `uuid.uuid4()`
+- **Table auto-creation**: `Base.metadata.create_all(bind=engine)` runs at `main.py` module load time — tables are created on every backend start
+- **Password truncation**: Passwords truncated to 72 bytes before bcrypt hashing in `auth.py:verify_password` and `get_password_hash`
+- **API key format**: Keys have prefix `sk-lr-` (NOT `sk-`), stored as SHA-256 hashes. The raw key is returned only once at creation time
+- **Login format**: `/auth/login` expects `OAuth2PasswordRequestForm` — the `username` field holds the email, sent as `application/x-www-form-urlencoded` (not JSON)
+- **Proxy endpoint**: `/v1/{path:path}` validates API keys, forwards to LiteLLM, records usage. Handles streaming via `StreamingResponse` with `aiter_raw()`
+- **Pricing**: Defined separately in both `billing.py` (MODEL_PRICING dict) and `main.py` (PRICING dict for `/billing/models` endpoint) — keep these in sync
+- **Payment gateways**: Use `PaymentGatewayFactory.get_gateway(provider)` with singleton-like caching. Providers: `stripe`, `coinbase`, `paypal`, `local`
+- **CORS**: When `CORS_ALLOW_ALL=true`, `allow_credentials` must be `False` (browser restriction)
+- **LiteLLM health check**: Intentionally disabled in lifespan handler; LiteLLM registration failures are logged as warnings, not hard errors
+
+### Frontend
+
+- **HashRouter** (not BrowserRouter): All routes use `#/dashboard`, `#/billing`, etc. Critical for nginx deployment and Docker
+- **Auth flow**: Token in `localStorage`, axios interceptor auto-attaches Bearer header, 401 interceptor redirects to `/login`
+- **Login**: Sends `application/x-www-form-urlencoded` with `username` = email (matching backend's OAuth2PasswordRequestForm)
+- **API calls**: Import `api` from `services/api.js` — already configured with base URL from `REACT_APP_API_URL`
+- **Tailwind CSS**: Utility-first styling, no component library (shadcn/ui NOT used)
+- **react-hot-toast**: Notification library used across all pages
+
+### Testing
+
+- **Unit tests**: Mock `db` sessions with `MagicMock()`, test manager methods in isolation
+- **Integration tests**: Use `TestClient` with SQLite in-memory (`sqlite:///:memory:`), override `get_db` dependency. Tables created/dropped per-function
+- **Run from backend dir**: All Python test commands `cd backend` first (see Makefile `test-unit`/`test-integration` targets)
+- **pytest config**: `asyncio_mode = auto`, strict markers
+- **E2E**: Playwright with `tests/playwright.config.js`. Run `cd tests && npm install && npx playwright test`. Assumes services are running
+
+## Gotchas
+
+1. **`process_webhook_result()` in `main.py`** references `SessionLocal` but it's imported from `database.py` — verify this is in scope; the function is called from `payment_webhook()` which already has `db=Depends(get_db)`, so the `SessionLocal` usage inside `check_due_invoices()` and `process_webhook_result` may be mismatched scoping
+
+2. **Pricing duplication**: Model pricing (`MODEL_PRICING` in `billing.py` and `PRICING` in `main.py`) must be kept synchronized manually. There's no shared source of truth
+
+3. **Frontend nginx port mapping**: nginx serves on port 3000 inside container, but docker-compose maps `3001:3000`. The frontend `nginx.conf` is in `frontend/nginx.conf`
+
+4. **Alembic auto-generation**: Run `make makemigrations message="..."` inside the backend container — the `$message` variable passes the migration name
+
+5. **Two PostgreSQL databases**: `llm_router` for the backend app, `litellm` for the LiteLLM proxy. Both share the same PostgreSQL instance but have separate databases
+
+6. **LiteLLM license**: Embedded in `config.yaml` — has an expiration date (currently 2026-06-13)
+
+7. **Ollama models**: Not auto-pulled. Use `make pull-models` or `docker compose exec ollama ollama pull <model>`
+
+8. **Backend volume mount**: `docker-compose.yml` mounts `./backend:/app` — code changes are reflected immediately in the container (uvicorn reload)
+
+9. **Route ordering**: The proxy catch-all `/v1/{path:path}` must come after all other routes in `main.py` since it matches any v1 path
+
+10. **API key registration**: When creating an API key, an attempt is made to register it with LiteLLM via `POST /key/generate`. If LiteLLM is unreachable, it logs a warning but does NOT fail the request — the key works for the backend but LiteLLM won't recognize it

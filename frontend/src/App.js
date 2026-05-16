@@ -9,6 +9,7 @@ import Dashboard from './pages/Dashboard';
 import APIKeys from './pages/APIKeys';
 import Usage from './pages/Usage';
 import Models from './pages/Models';
+import Billing from './pages/Billing';
 import ProtectedRoute from './components/ProtectedRoute';
 
 function AppRoutes() {
@@ -24,6 +25,7 @@ function AppRoutes() {
           <Route path="api-keys" element={<APIKeys />} />
           <Route path="usage" element={<Usage />} />
           <Route path="models" element={<Models />} />
+          <Route path="billing" element={<Billing />} />
         </Route>
       </Routes>
     </>

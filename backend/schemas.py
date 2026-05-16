@@ -76,6 +76,76 @@ class ProxyResponse(BaseModel):
     usage: Dict[str, int]
 
 
+# Payment schemas
+class CheckoutSessionRequest(BaseModel):
+    price_id: str
+    success_url: Optional[str] = None
+    cancel_url: Optional[str] = None
+    provider: Optional[str] = "stripe"
+
+
+class CheckoutSessionResponse(BaseModel):
+    url: str
+    session_id: str
+    provider: str
+
+
+class SubscriptionResponse(BaseModel):
+    id: str
+    provider: str
+    status: str
+    plan_id: Optional[str]
+    current_period_start: Optional[datetime]
+    current_period_end: Optional[datetime]
+    cancel_at_period_end: bool
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class InvoiceResponse(BaseModel):
+    id: str
+    month: str
+    amount_due: float
+    amount_paid: float
+    currency: str
+    status: str
+    due_date: Optional[datetime]
+    paid_at: Optional[datetime]
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class PaymentMethodResponse(BaseModel):
+    id: str
+    provider: str
+    type: str
+    last4: Optional[str]
+    is_default: bool
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class BillingPortalRequest(BaseModel):
+    return_url: str
+    provider: Optional[str] = "stripe"
+
+
+class BillingPortalResponse(BaseModel):
+    url: str
+
+
+class PaymentWebhookEvent(BaseModel):
+    provider: str
+    payload: Any
+    signature: Optional[str] = None
+
+
 # Error response
 class ErrorResponse(BaseModel):
     detail: str

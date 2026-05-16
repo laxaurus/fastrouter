@@ -31,6 +31,11 @@ from users import UserManager
 from api_keys import APIKeyManager
 from billing import BillingManager
 from startup import wait_for_litellm
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from payments import PaymentGatewayFactory
+from payments.base import WebhookEvent
 from schemas import (
     UserResponse,
     APIKeyCreate,
@@ -39,7 +44,15 @@ from schemas import (
     ModelInfo,
     ProxyRequest,
     ProxyResponse,
+    CheckoutSessionRequest,
+    CheckoutSessionResponse,
+    SubscriptionResponse,
+    InvoiceResponse,
+    PaymentMethodResponse,
+    BillingPortalRequest,
+    BillingPortalResponse,
 )
+from models import Subscription, Invoice, PaymentMethod, PaymentTransaction
 
 # Create tables
 Base.metadata.create_all(bind=engine)
@@ -47,16 +60,50 @@ Base.metadata.create_all(bind=engine)
 # Rate limiter
 limiter = Limiter(key_func=get_remote_address)
 
+scheduler = AsyncIOScheduler()
+
+
+async def check_due_invoices():
+    """Background task: check for due invoices and attempt payment"""
+    db = SessionLocal()
+    try:
+        billing_manager = BillingManager(db)
+        due_invoices = db.query(Invoice).filter(
+            Invoice.status == "open",
+            Invoice.due_date <= datetime.utcnow()
+        ).all()
+        for inv in due_invoices:
+            user = inv.user
+            if user and user.default_payment_provider and user.default_payment_provider != "local":
+                try:
+                    gateway = gateway_factory.get_gateway(user.default_payment_provider)
+                    print(f"Processing due invoice {inv.id} for user {user.id} via {user.default_payment_provider}")
+                except Exception as e:
+                    print(f"Error processing invoice {inv.id}: {e}")
+    except Exception as e:
+        print(f"Error in check_due_invoices: {e}")
+    finally:
+        db.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan handler"""
     # Startup
     print("Starting LLM Router Backend...")
+    scheduler.add_job(
+        check_due_invoices,
+        CronTrigger(hour=2, minute=0),
+        id="check_due_invoices",
+        replace_existing=True,
+    )
+    scheduler.start()
     # Note: LiteLLM health check disabled due to container networking issues
     # await wait_for_litellm()
     yield
     # Shutdown
     print("Shutting down...")
+    scheduler.shutdown()
 
 app = FastAPI(
     title="LLM Router API",
@@ -92,6 +139,31 @@ security = HTTPBearer()
 # LiteLLM Proxy URL
 LITELLM_PROXY_URL = os.getenv("LITELLM_PROXY_URL", "http://litellm-proxy:4000")
 LITELLM_MASTER_KEY = os.getenv("LITELLM_MASTER_KEY", "sk-litellm-master")
+
+# Payment gateway configuration
+PAYMENT_CONFIG = {
+    "stripe": {
+        "api_key": os.getenv("STRIPE_API_KEY", ""),
+        "webhook_secret": os.getenv("STRIPE_WEBHOOK_SECRET", ""),
+    },
+    "coinbase": {
+        "api_key": os.getenv("COINBASE_COMMERCE_API_KEY", ""),
+        "webhook_secret": os.getenv("COINBASE_COMMERCE_WEBHOOK_SECRET", ""),
+    },
+    "paypal": {
+        "client_id": os.getenv("PAYPAL_CLIENT_ID", ""),
+        "client_secret": os.getenv("PAYPAL_CLIENT_SECRET", ""),
+        "webhook_id": os.getenv("PAYPAL_WEBHOOK_ID", ""),
+        "sandbox": os.getenv("PAYPAL_SANDBOX", "true").lower() == "true",
+    },
+    "local": {
+        "allowed_methods": ["bank_transfer", "manual"],
+        "bank_name": os.getenv("LOCAL_BANK_NAME", ""),
+        "account_number": os.getenv("LOCAL_ACCOUNT_NUMBER", ""),
+        "routing_number": os.getenv("LOCAL_ROUTING_NUMBER", ""),
+    },
+}
+gateway_factory = PaymentGatewayFactory(PAYMENT_CONFIG)
 
 
 # ========== Health Check ==========
@@ -357,6 +429,262 @@ async def list_models():
             ))
     
     return model_info
+
+
+# ========== Payment / Billing Endpoints ==========
+
+
+@app.post("/billing/create-checkout-session", response_model=CheckoutSessionResponse)
+async def create_checkout_session(
+    req: CheckoutSessionRequest,
+    current_user=Depends(get_current_user),
+    db=Depends(get_db)
+):
+    """Create a checkout session for payment or subscription"""
+    gateway = gateway_factory.get_gateway(req.provider)
+
+    # Resolve customer ID for the provider
+    customer_id = None
+    if req.provider == "stripe":
+        if not current_user.stripe_customer_id:
+            customer_id = await gateway.create_customer(
+                current_user.email, current_user.name
+            )
+            current_user.stripe_customer_id = customer_id
+            db.commit()
+        else:
+            customer_id = current_user.stripe_customer_id
+    elif req.provider in ("paypal", "coinbase", "local"):
+        customer_id = current_user.email
+
+    session = await gateway.create_checkout_session(
+        price_id=req.price_id,
+        success_url=req.success_url or os.getenv("PAYMENT_SUCCESS_URL", "http://localhost:3001/#/billing?success=true"),
+        cancel_url=req.cancel_url or os.getenv("PAYMENT_CANCEL_URL", "http://localhost:3001/#/billing?canceled=true"),
+        customer_id=customer_id,
+        metadata={"user_id": current_user.id},
+    )
+
+    # Create a pending transaction record for tracking
+    tx = PaymentTransaction(
+        user_id=current_user.id,
+        provider=req.provider,
+        provider_transaction_id=session.session_id,
+        amount=0.0,  # Will be updated on webhook confirmation
+        currency="USD",
+        status="pending",
+    )
+    db.add(tx)
+    db.commit()
+
+    return CheckoutSessionResponse(
+        url=session.url,
+        session_id=session.session_id,
+        provider=session.provider,
+    )
+
+
+@app.post("/billing/create-portal-session", response_model=BillingPortalResponse)
+async def create_billing_portal(
+    req: BillingPortalRequest,
+    current_user=Depends(get_current_user),
+):
+    """Create a customer portal session for managing subscriptions"""
+    gateway = gateway_factory.get_gateway(req.provider)
+
+    customer_id = current_user.stripe_customer_id or current_user.email
+
+    url = await gateway.create_portal_session(
+        customer_id,
+        req.return_url or os.getenv("PAYMENT_RETURN_URL", "http://localhost:3001/#/billing"),
+    )
+    return BillingPortalResponse(url=url)
+
+
+@app.post("/billing/webhook/{provider}")
+async def payment_webhook(
+    provider: str,
+    request: Request,
+    db=Depends(get_db)
+):
+    """Handle incoming payment webhooks from providers"""
+    gateway = gateway_factory.get_gateway(provider)
+    payload = await request.body()
+    signature = (
+        request.headers.get("stripe-signature")
+        or request.headers.get("X-CC-Webhook-Signature")
+        or request.headers.get("Paypal-Transmission-Id")
+        or ""
+    )
+
+    event = WebhookEvent(
+        type=request.headers.get("X-Event-Type", "unknown"),
+        provider=provider,
+        raw_event=payload,
+        data={},
+    )
+    result = await gateway.handle_webhook(event)
+    process_webhook_result(db, result, provider)
+
+    return {"status": "ok", "event": result}
+
+
+@app.get("/billing/subscriptions", response_model=list[SubscriptionResponse])
+async def list_subscriptions(
+    current_user=Depends(get_current_user),
+    db=Depends(get_db)
+):
+    """List subscriptions for current user"""
+    subs = db.query(Subscription).filter(
+        Subscription.user_id == current_user.id
+    ).order_by(Subscription.created_at.desc()).all()
+    return [
+        SubscriptionResponse(
+            id=s.id,
+            provider=s.provider,
+            status=s.status,
+            plan_id=s.plan_id,
+            current_period_start=s.current_period_start,
+            current_period_end=s.current_period_end,
+            cancel_at_period_end=s.cancel_at_period_end,
+            created_at=s.created_at,
+        )
+        for s in subs
+    ]
+
+
+@app.post("/billing/subscriptions/{sub_id}/cancel")
+async def cancel_subscription_endpoint(
+    sub_id: str,
+    current_user=Depends(get_current_user),
+    db=Depends(get_db)
+):
+    """Cancel a subscription"""
+    sub = db.query(Subscription).filter(
+        Subscription.id == sub_id,
+        Subscription.user_id == current_user.id
+    ).first()
+    if not sub:
+        raise HTTPException(status_code=404, detail="Subscription not found")
+
+    gateway = gateway_factory.get_gateway(sub.provider)
+    result = await gateway.cancel_subscription(
+        sub.provider_subscription_id, at_period_end=True
+    )
+
+    sub.status = result.status
+    sub.cancel_at_period_end = result.cancel_at_period_end
+    sub.updated_at = datetime.utcnow()
+    db.commit()
+
+    return {"message": "Subscription canceled", "status": sub.status}
+
+
+@app.get("/billing/invoices", response_model=list[InvoiceResponse])
+async def list_invoices(
+    current_user=Depends(get_current_user),
+    db=Depends(get_db)
+):
+    """List invoices for current user"""
+    invoices = db.query(Invoice).filter(
+        Invoice.user_id == current_user.id
+    ).order_by(Invoice.created_at.desc()).all()
+    return [
+        InvoiceResponse(
+            id=inv.id,
+            month=inv.month,
+            amount_due=inv.amount_due,
+            amount_paid=inv.amount_paid,
+            currency=inv.currency,
+            status=inv.status,
+            due_date=inv.due_date,
+            paid_at=inv.paid_at,
+            created_at=inv.created_at,
+        )
+        for inv in invoices
+    ]
+
+
+@app.get("/billing/payment-methods", response_model=list[PaymentMethodResponse])
+async def list_payment_methods_endpoint(
+    current_user=Depends(get_current_user),
+    db=Depends(get_db)
+):
+    """List saved payment methods for current user"""
+    methods = db.query(PaymentMethod).filter(
+        PaymentMethod.user_id == current_user.id
+    ).order_by(PaymentMethod.is_default.desc(), PaymentMethod.created_at.desc()).all()
+    return [
+        PaymentMethodResponse(
+            id=m.id,
+            provider=m.provider,
+            type=m.type,
+            last4=m.last4,
+            is_default=m.is_default,
+            created_at=m.created_at,
+        )
+        for m in methods
+    ]
+
+
+def process_webhook_result(db, result: dict, provider: str) -> None:
+    """Process a webhook event result and update database records"""
+    event_type = result.get("type", "")
+    data = result.get("data", {})
+
+    if event_type == "checkout.session.completed" or event_type == "charge:confirmed":
+        session_id = data.get("session_id", "") or data.get("charge_id", "")
+        if session_id:
+            tx = db.query(PaymentTransaction).filter(
+                PaymentTransaction.provider_transaction_id == session_id
+            ).first()
+            if tx:
+                tx.status = "succeeded"
+                if tx.invoice:
+                    tx.invoice.status = "paid"
+                    tx.invoice.paid_at = datetime.utcnow()
+                    tx.invoice.amount_paid = tx.amount
+                db.commit()
+
+    elif event_type == "invoice.paid":
+        subscription_id = data.get("subscription_id", "")
+        if subscription_id:
+            sub = db.query(Subscription).filter(
+                Subscription.provider_subscription_id == subscription_id
+            ).first()
+            if sub:
+                inv = Invoice(
+                    user_id=sub.user_id,
+                    subscription_id=sub.id,
+                    month=datetime.utcnow().strftime("%Y-%m"),
+                    amount_due=data.get("amount_paid", 0) / 100,
+                    amount_paid=data.get("amount_paid", 0) / 100,
+                    currency=data.get("currency", "usd"),
+                    status="paid",
+                    paid_at=datetime.utcnow(),
+                )
+                db.add(inv)
+                db.commit()
+
+    elif event_type == "invoice.payment_failed":
+        subscription_id = data.get("subscription_id", "")
+        if subscription_id:
+            sub = db.query(Subscription).filter(
+                Subscription.provider_subscription_id == subscription_id
+            ).first()
+            if sub:
+                sub.status = "past_due"
+                db.commit()
+
+    elif event_type in ("customer.subscription.deleted", "BILLING.SUBSCRIPTION.CANCELLED"):
+        subscription_id = data.get("subscription_id", "")
+        if subscription_id:
+            sub = db.query(Subscription).filter(
+                Subscription.provider_subscription_id == subscription_id
+            ).first()
+            if sub:
+                sub.status = "canceled"
+                db.commit()
 
 
 # ========== Proxy Requests ==========

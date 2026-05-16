@@ -36,6 +36,20 @@ services:
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:-sk-litellm-master}
       - CORS_ALLOW_ALL=${CORS_ALLOW_ALL:-false}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:3001}
+      - STRIPE_API_KEY=${STRIPE_API_KEY:-}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-}
+      - COINBASE_COMMERCE_API_KEY=${COINBASE_COMMERCE_API_KEY:-}
+      - COINBASE_COMMERCE_WEBHOOK_SECRET=${COINBASE_COMMERCE_WEBHOOK_SECRET:-}
+      - PAYPAL_CLIENT_ID=${PAYPAL_CLIENT_ID:-}
+      - PAYPAL_CLIENT_SECRET=${PAYPAL_CLIENT_SECRET:-}
+      - PAYPAL_WEBHOOK_ID=${PAYPAL_WEBHOOK_ID:-}
+      - PAYPAL_SANDBOX=${PAYPAL_SANDBOX:-true}
+      - PAYMENT_SUCCESS_URL=${PAYMENT_SUCCESS_URL:-http://localhost:3001/#/billing?success=true}
+      - PAYMENT_CANCEL_URL=${PAYMENT_CANCEL_URL:-http://localhost:3001/#/billing?canceled=true}
+      - PAYMENT_RETURN_URL=${PAYMENT_RETURN_URL:-http://localhost:3001/#/billing}
+      - LOCAL_BANK_NAME=${LOCAL_BANK_NAME:-}
+      - LOCAL_ACCOUNT_NUMBER=${LOCAL_ACCOUNT_NUMBER:-}
+      - LOCAL_ROUTING_NUMBER=${LOCAL_ROUTING_NUMBER:-}
     volumes:
       - ./backend:/app
     depends_on:
@@ -53,7 +67,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        - REACT_APP_API_URL=http://localhost:8000
+        - REACT_APP_API_URL=http://192.168.1.119:8000
     ports:
       - "3001:3000"
     depends_on:

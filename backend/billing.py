@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from models import UsageRecord, BillingRecord
+from models import UsageRecord, BillingRecord, Subscription, Invoice, PaymentTransaction
 
 
 # Model pricing (USD per 1K tokens)
@@ -213,3 +213,101 @@ class BillingManager:
         self.db.refresh(record)
         
         return record
+
+    # ----- Payment / Invoice Management -----
+
+    def create_invoice(
+        self,
+        user_id: str,
+        month: str,
+        amount_due: float,
+        due_date: Optional[datetime] = None,
+        currency: str = "USD",
+        subscription_id: Optional[str] = None,
+    ) -> Invoice:
+        """Create an invoice record for a user"""
+        invoice = Invoice(
+            user_id=user_id,
+            subscription_id=subscription_id,
+            month=month,
+            amount_due=amount_due,
+            amount_paid=0.0,
+            currency=currency,
+            status="open",
+            due_date=due_date or (datetime.utcnow() + timedelta(days=30)),
+        )
+        self.db.add(invoice)
+        self.db.commit()
+        self.db.refresh(invoice)
+        return invoice
+
+    def mark_invoice_paid(
+        self,
+        invoice_id: str,
+        amount: float,
+        provider: str,
+        provider_tx_id: str,
+    ) -> Invoice:
+        """Mark an invoice as paid and create a payment transaction"""
+        invoice = self.db.query(Invoice).filter(Invoice.id == invoice_id).first()
+        if not invoice:
+            raise ValueError(f"Invoice {invoice_id} not found")
+        invoice.status = "paid"
+        invoice.amount_paid = amount
+        invoice.paid_at = datetime.utcnow()
+        tx = PaymentTransaction(
+            invoice_id=invoice.id,
+            user_id=invoice.user_id,
+            provider=provider,
+            provider_transaction_id=provider_tx_id,
+            amount=amount,
+            currency=invoice.currency,
+            status="succeeded",
+        )
+        self.db.add(tx)
+        self.db.commit()
+        self.db.refresh(invoice)
+        return invoice
+
+    def get_user_subscription(self, user_id: str) -> Optional[Subscription]:
+        """Get the active subscription for a user"""
+        return self.db.query(Subscription).filter(
+            Subscription.user_id == user_id,
+            Subscription.status.in_(["active", "trialing"]),
+        ).first()
+
+    @staticmethod
+    def check_recurring_billing(db: Session) -> List[Dict]:
+        """Find all active subscriptions past period end and create new invoices"""
+        results = []
+        now = datetime.utcnow()
+        subscriptions = db.query(Subscription).filter(
+            Subscription.status == "active",
+            Subscription.current_period_end <= now,
+        ).all()
+        for sub in subscriptions:
+            next_month = now.strftime("%Y-%m")
+            invoice = Invoice(
+                user_id=sub.user_id,
+                subscription_id=sub.id,
+                month=next_month,
+                amount_due=0.0,
+                amount_paid=0.0,
+                currency="USD",
+                status="open",
+                due_date=now + timedelta(days=30),
+            )
+            db.add(invoice)
+            if sub.current_period_end:
+                next_start = sub.current_period_end
+                next_end = next_start + timedelta(days=30)
+                sub.current_period_start = next_start
+                sub.current_period_end = next_end
+            sub.updated_at = now
+            results.append({
+                "subscription_id": sub.id,
+                "user_id": sub.user_id,
+                "invoice_month": next_month,
+            })
+        db.commit()
+        return results

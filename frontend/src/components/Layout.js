@@ -11,6 +11,7 @@ const Layout = () => {
     { path: '/api-keys', label: 'API Keys', icon: '🔑' },
     { path: '/usage', label: 'Usage', icon: '📈' },
     { path: '/models', label: 'Models', icon: '🤖' },
+    { path: '/billing', label: 'Billing', icon: '💳' },
   ];
 
   return (
