@@ -42,8 +42,8 @@ make build
 # 5. Start all services
 make up
 
-# 6. Run migrations (first deploy only)
-make migrate
+# 6. Stamp migrations (schema already created by create_all())
+docker compose exec backend alembic stamp head
 
 # 7. Verify
 curl http://localhost:8000/health
@@ -100,16 +100,21 @@ These are passed to the LiteLLM container by docker-compose from the host enviro
 
 Migrations run via Alembic. The `alembic/env.py` reads `DATABASE_URL` from the environment automatically.
 
+**Important**: `Base.metadata.create_all()` in `main.py` runs on every backend startup and creates all tables with current columns. This means on a fresh deploy, tables already exist before Alembic runs. Use `stamp head` not `upgrade head`.
+
 ```bash
-# Run all pending migrations (first deploy, or after pulling updates)
-make migrate
+# First deploy: stamp (schema already matches via create_all)
+docker compose exec backend alembic stamp head
+
+# After pulling code with NEW migration files: run pending migrations
+docker compose exec backend alembic upgrade head
 
 # Generate a new migration after model changes
 make makemigrations message="describe your change"
 
 # Check current migration state
-make shell-backend
-alembic current
+docker compose exec backend alembic current
+docker compose exec backend alembic history
 ```
 
 ### How migrations work on first deploy
@@ -210,11 +215,114 @@ make test-integration   # Run integration tests
 make db-backup          # Dump database to SQL file
 ```
 
+## Cloning an existing database to a new instance
+
+Use this when migrating from a running LLM Router instance to a fresh deployment while preserving all users, API keys, usage history, and billing data.
+
+### How schema creation works
+
+Schema comes from two sources — this matters when cloning:
+
+```
+main.py:58   →  Base.metadata.create_all()      ← runs EVERY startup, creates ALL tables
+Dockerfile   →  alembic upgrade head              ← runs on container start (migration 838ee0ae6db3)
+```
+
+The Alembic migration only adds `stripe_customer_id` + `default_payment_provider` to the `users` table. The payment tables (`subscriptions`, `invoices`, `payment_methods`, `payment_transactions`) are created by `create_all()`, not by any migration.
+
+On a clone, the new instance's `create_all()` creates everything fresh, then the migration tries to add columns that already exist — this fails. The procedure below handles this.
+
+### Step-by-step clone
+
+```bash
+# ========== On the OLD instance ==========
+
+# 1. Dump the entire llm_router database
+docker compose exec postgres pg_dump -U postgres llm_router > llm_router_dump.sql
+
+# 2. Copy the dump to the new server
+scp llm_router_dump.sql user@new-server:/path/to/fastrouter/
+
+
+# ========== On the NEW instance ==========
+
+# 3. Clone the project and configure
+git clone https://github.com/laxaurus/fastrouter.git
+cd fastrouter
+cp .env.example .env
+# Edit .env with your production values (SECRET_KEY, API keys, etc.)
+# Edit docker-compose.yml to set REACT_APP_API_URL
+
+# 4. Start only the database first
+docker compose up -d postgres
+
+# 5. Wait for Postgres to be healthy, then restore the dump
+docker compose exec -T postgres psql -U postgres -d llm_router < llm_router_dump.sql
+
+# 6. Stamp the migration as already applied
+#    (Data already has the columns; migration doesn't need to run)
+docker compose up -d backend
+docker compose exec backend alembic stamp head
+
+# 7. Start remaining services
+docker compose up -d
+
+# 8. Verify
+curl http://localhost:8000/health
+# Check that the frontend loads existing data at http://YOUR_IP:3001/#/dashboard
+```
+
+### Alternative: fresh deploy without cloning data
+
+If you don't need to preserve data from the old instance:
+
+```bash
+git clone https://github.com/laxaurus/fastrouter.git
+cd fastrouter
+cp .env.example .env
+# Edit .env and docker-compose.yml
+
+docker compose up -d postgres
+# Wait ~10s for Postgres to start
+
+# Start backend — create_all() builds all tables fresh
+docker compose up -d backend
+
+# Stamp migration so Alembic knows it's applied
+docker compose exec backend alembic stamp head
+
+# Then run migrations going forward (for future changes)
+# docker compose exec backend alembic upgrade head
+
+# Start everything
+docker compose up -d
+curl http://localhost:8000/health
+```
+
+### Understanding `stamp head` vs `upgrade head`
+
+| Command | What it does |
+|---|---|
+| `alembic upgrade head` | Runs all unapplied migration scripts against the database |
+| `alembic stamp head` | Marks all migrations as applied **without running them** — use when the schema already matches |
+
+Since `create_all()` in `main.py` creates the full schema including all columns and tables, there's nothing for the migration to do on a fresh DB. `stamp head` tells Alembic "the DB is already at this state" so future migrations work correctly.
+
+### Why the migration only adds columns
+
+The migration `838ee0ae6db3` was generated after the initial models were already deployed. At that point:
+- `users`, `api_keys`, `usage_records`, `billing_records` tables already existed
+- The migration only captured the **delta**: two new columns on `users`
+
+The new payment tables (`subscriptions`, `invoices`, `payment_methods`, `payment_transactions`) are created by `create_all()` at startup because they were never delta — they were added as new models alongside the migration.
+
 ## Troubleshooting
 
 **Backend can't connect to LiteLLM**: Check that `LITELLM_PROXY_URL` is `http://litellm-proxy:4000` (container hostname, not localhost).
 
-**Migrations fail with "relation already exists"**: The `Base.metadata.create_all()` in main.py creates tables at startup. Run `make migrate` to stamp the existing state — Alembic will see tables already exist and won't try to recreate them.
+**Migrations fail with "column already exists"**: `create_all()` already created the columns the migration tries to add. Use `alembic stamp head` instead of `alembic upgrade head`.
+
+**"relation already exists" error**: Same cause — use `alembic stamp head`.
 
 **Frontend shows blank page on refresh**: This is expected — the app uses HashRouter (`#/` URLs). Navigate to `http://server:3001/#/dashboard`.
 

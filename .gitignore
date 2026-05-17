@@ -72,3 +72,6 @@ playwright/.cache/
 # Misc
 .DS_Store
 Thumbs.db
+
+backend/reports/
+reports/

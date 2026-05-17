@@ -1,22 +1,4 @@
 model_list:
-  - model_name: llama3.2
-    litellm_params:
-      model: ollama/llama3.2
-      api_base: http://ollama:11434
-      timeout: 120
-
-  - model_name: llama3.1
-    litellm_params:
-      model: ollama/llama3.1
-      api_base: http://ollama:11434
-      timeout: 120
-
-  - model_name: qwen2.5
-    litellm_params:
-      model: ollama/qwen2.5
-      api_base: http://ollama:11434
-      timeout: 120
-
   - model_name: gpt-4o
     litellm_params:
       model: openai/gpt-4o
@@ -35,6 +17,13 @@ model_list:
 general_settings:
   master_key: sk-litellm-master
   database_url: postgresql://postgres:postgres@postgres:5432/litellm
+
+litellm_settings:
+  cost_margin_config:
+    deepseek: 0.10       # 10% margin on DeepSeek
+    custom_openai: 0.20  # 20% margin on custom OpenAI (GLM-4.5-Air, qwen3.5-plus)
+    global: 0.05         # 5% fallback margin on everything else
+
 LITELLM_LICENSE: eyJleHBpcmF0aW9uX2RhdGUiOiAiMjAyNi0wNi0xMyIsICJ1c2VyX2lkIjogIm5ldy10cmlhbC1saWNlbnNlLWxpdGVsbG0iLCAiYWxsb3dlZF9mZWF0dXJlcyI6IFsiKiJdLCAibWF4X3VzZXJzIjogMTAwLCAibWF4X3RlYW1zIjogMjB9LnUSTmzvM2YnisdvrM9LS+XyuM/ovX0PnfncUSXzPHyBCMmkFuK3gS2NkpHCZrCn/1H+/TDWhnDnSg1CWo6/b87Ik1MriMFyX1Jiv9uSZW6mFFvO5Q6FfoNbUYLlXovcYg7rxNzpez6ZGAWCzmLTsKQizCYZiLj4UE+D1Y9RBgEauo65fwEQROV1RUXHbSumNZJgrusILMewWYNswaAza7UAkNmm0r0BJSQ5tI3PE9ERhzKnitLnIyIUw3GbBHJUFLepKRTfdfNQm45CG4UKycMun9cfF8oc5Q93kNibc/LsLQKTeKH0Kfio4D8URLEHMprHXFCCWkSw8L4C3N2smyY=
 
 
